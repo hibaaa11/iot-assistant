@@ -67,9 +67,28 @@ def load_index():
         return json.load(f)
 
 
+def to_english_query(question):
+    """Translate the search query to English so it matches the English document index."""
+    response = ollama.chat(
+        model=MODEL,
+        messages=[{
+            "role": "user",
+            "content": (
+                "Translate the following question to English for document search. "
+                "If it is already in English, return it unchanged. "
+                "Reply with ONLY the translated question, nothing else.\n\n"
+                f"{question}"
+            ),
+        }],
+        options={"temperature": 0},
+    )
+    return response["message"]["content"].strip() or question
+
+
 def retrieve(question):
     passages = load_index()
-    q_emb = embed(["search_query: " + question])[0]
+    search_query = to_english_query(question)
+    q_emb = embed(["search_query: " + search_query])[0]
     scored = [
         {"text": p["text"], "source": p["source"], "distance": cosine_distance(q_emb, p["embedding"])}
         for p in passages

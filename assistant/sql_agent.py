@@ -48,13 +48,15 @@ Database schema:
 Facts about the data:
   - One reading every 5 minutes for each machine and each sensor.
   - Data range: from 2026-11-02 to 2026-11-23 (all times are UTC). Today's date is {today}.
-  - Normal values: temperature about 65 (degrees C), vibration about 2 (mm/s), courant about 12 (amperes).
+  - For relative periods, anchor to the end of the dataset (2026-11-23): "last day" or "yesterday" means DATE(temps) = '2026-11-23'; "last week" means DATE(temps) BETWEEN '2026-11-16' AND '2026-11-23'.
+  - Machine names are 'machine_1', 'machine_2', 'machine_3' (map "machine 1" to 'machine_1', "machine 2" to 'machine_2', etc.).
+  - Normal values and warning thresholds: temperature ~65 C (warning > 80, stop > 90), vibration ~2 mm/s (warning > 4, stop > 6), courant ~12 A (warning > 16, stop > 20).
 
 Rules:
   1. Return ONLY the SQL query, inside a ```sql code block. No explanation.
   2. Only SELECT queries. Never modify data.
-  3. Always filter on capteur when a sensor is mentioned, because valeur mixes all sensors.
-  4. When the question asks for ONE value (highest, peak, maximum, lowest, minimum, average, how many), the query MUST use an aggregate function (MAX, MIN, AVG, COUNT) and return a single row. Never return raw readings for such a question. "highest", "peak" and "maximum" mean MAX(valeur); "lowest" means MIN(valeur); "average" means AVG(valeur).
+  3. If a specific sensor or symptom is mentioned ("overheat" -> 'temperature', "spike" -> 'courant'), filter on capteur. If NO specific sensor is mentioned (e.g. "any problem", "any issue", "status"), query all three sensors using GROUP BY capteur with MIN(valeur), MAX(valeur), AVG(valeur).
+  4. When the question asks for ONE value or a yes/no check (highest, peak, maximum, lowest, minimum, average, how many, did it overheat), the query MUST use an aggregate function (MAX, MIN, AVG, COUNT) rather than raw readings. "highest", "peak" and "maximum" mean MAX(valeur); "lowest" means MIN(valeur); "average" means AVG(valeur).
   5. For a given day, use ONE condition: DATE(temps) = 'YYYY-MM-DD' (for example DATE(temps) = '2026-11-05'). For several days, use DATE(temps) BETWEEN 'YYYY-MM-DD' AND 'YYYY-MM-DD'. Never use hours.
   6. Use only the table mesures and the columns above.
 
@@ -94,6 +96,23 @@ SELECT MAX(valeur) AS max_temp
 FROM mesures
 WHERE machine = 'machine_1' AND capteur = 'temperature'
   AND DATE(temps) = '2026-11-07';
+```
+
+Question: Did machine 2 overheat last week?
+```sql
+SELECT MAX(valeur) AS max_temp
+FROM mesures
+WHERE machine = 'machine_2' AND capteur = 'temperature'
+  AND DATE(temps) BETWEEN '2026-11-16' AND '2026-11-23';
+```
+
+Question: Did machine 1 have any problem on the last day?
+```sql
+SELECT capteur, MIN(valeur) AS min_val, MAX(valeur) AS max_val, AVG(valeur) AS avg_val
+FROM mesures
+WHERE machine = 'machine_1'
+  AND DATE(temps) = '2026-11-23'
+GROUP BY capteur;
 ```
 """
 
@@ -220,6 +239,8 @@ def ask(question):
         "You are given the final result of a database query that already answers the question. "
         "The query was already filtered and sorted, so the rows shown are the answer: "
         "do not comment on how many rows there are and do not say that data is missing.\n"
+        "Reference thresholds: temperature normal ~65 C (warning > 80, stop > 90); "
+        "vibration normal ~2 mm/s (warning > 4, stop > 6); courant normal ~12 A (warning > 16, stop > 20).\n"
         "Write one or two short sentences that state the answer directly, "
         "quoting the machine names, the values and the dates exactly as they appear in the data. "
         "Do not invent anything. Answer in the same language as the question.\n\n"
