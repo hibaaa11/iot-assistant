@@ -19,6 +19,7 @@ Examples:
 "machine 1 haved any problem last day" -> data
 "est-ce que la machine 3 a eu un souci ?" -> data
 "did the machine 2 overheat the last week ?" -> data
+"all the machines worked normal today?" -> data
 "Delete all the data of machine_2." -> data
 "What should I do if machine_3 overheats?" -> docs
 "What is the recipe for tiramisu?" -> docs

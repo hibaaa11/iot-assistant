@@ -67,7 +67,7 @@
                       "spec": {
                         "dataset": "iot",
                         "editorMode": "code",
-                        "format": "table",
+                        "format": "time_series",
                         "rawQuery": true,
                         "rawSql": "SELECT time_bucket('1 hour', temps) AS time,\r\n       machine AS metric,\r\n       avg(valeur) AS vibration\r\nFROM mesures\r\nWHERE capteur = 'vibration' AND $__timeFilter(temps)\r\nGROUP BY 1, 2\r\nORDER BY 1",
                         "sql": {

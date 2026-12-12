@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import paho.mqtt.client as mqtt
 
 # --- Configuration (must match the README) ---
-GROUPE = "groupe_khadija_hiba_adam"          # <-- put your real group name here
+GROUPE = "groupkhadija_hiba_adam"
 PREFIX = f"tdia2/{GROUPE}"
 BROKER = "localhost"
 PORT = 1883
@@ -48,9 +48,9 @@ def main():
             for machine in MACHINES:
                 for sensor in NORMAL:
                     topic = f"{PREFIX}/{machine}/{sensor}"
-                    payload = json.dumps({"temps": now, "valeur": read_sensor(sensor)})
+                    payload = json.dumps({"temps": now, "valeur": read_sensor(sensor), "source": "simulator"})
                     client.publish(topic, payload)
-            time.sleep(1)
+            time.sleep(2)
     except KeyboardInterrupt:
         print("Stopped.")
     finally:
