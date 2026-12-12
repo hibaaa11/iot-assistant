@@ -7,7 +7,7 @@ SELECT t, m.machine, s.capteur,
        round((s.moyenne + (random() + random() + random() - 1.5) * 2 * s.bruit)::numeric, 2)
 FROM generate_series(
        date_trunc('hour', now()) - interval '21 days',
-       date_trunc('hour', now()) - interval '1 hour',
+       date_trunc('hour', now()),
        interval '5 minutes') AS t
 CROSS JOIN (VALUES ('machine_1'), ('machine_2'), ('machine_3')) AS m(machine)
 CROSS JOIN (VALUES ('temperature', 65.0, 2.0),

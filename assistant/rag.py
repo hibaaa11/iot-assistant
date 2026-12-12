@@ -15,7 +15,7 @@ MAX_DISTANCE = 0.6   # passages farther than this are considered not relevant
 
 
 def embed(texts):
-    return ollama.embed(model=EMBED_MODEL, input=texts)["embeddings"]
+    return ollama.embed(model=EMBED_MODEL, input=texts, keep_alive="30m")["embeddings"]
 
 
 def cosine_distance(a, b):
@@ -60,15 +60,39 @@ def index_documents():
     print(f"Indexed {len(passages)} passages from {len(set(p['source'] for p in passages))} documents.")
 
 
+_INDEX_CACHE = None
+
+
 def load_index():
+    global _INDEX_CACHE
+    if _INDEX_CACHE is not None:
+        return _INDEX_CACHE
     if not os.path.exists(INDEX_FILE):
         raise FileNotFoundError("No index found. Run: python assistant\\rag.py --index")
     with open(INDEX_FILE, encoding="utf-8") as f:
-        return json.load(f)
+        _INDEX_CACHE = json.load(f)
+    return _INDEX_CACHE
+
+
+_NON_EN_HINTS = (
+    "quel", "quelle", "quels", "quelles", "quoi", "comment", "pourquoi", "quand",
+    "est-ce", "faut", "faire", "chauffe", "surchauffe", "courant",
+    "que ", "si ", "les ", "des ", "une ", "pour ", "dans ", "avec ",
+)
+
+
+def needs_translation(question):
+    """Fast check so English queries skip an extra LLM translation call."""
+    if not question.isascii():
+        return True
+    low = f" {question.lower()} "
+    return any(hint in low for hint in _NON_EN_HINTS)
 
 
 def to_english_query(question):
     """Translate the search query to English so it matches the English document index."""
+    if not needs_translation(question):
+        return question
     response = ollama.chat(
         model=MODEL,
         messages=[{
@@ -80,7 +104,8 @@ def to_english_query(question):
                 f"{question}"
             ),
         }],
-        options={"temperature": 0},
+        keep_alive="30m",
+        options={"temperature": 0, "num_ctx": 1024, "num_predict": 40},
     )
     return response["message"]["content"].strip() or question
 
@@ -115,7 +140,8 @@ def answer_from_docs(question):
     response = ollama.chat(
         model=MODEL,
         messages=[{"role": "user", "content": prompt}],
-        options={"temperature": 0},
+        keep_alive="30m",
+        options={"temperature": 0, "num_ctx": 1024, "num_predict": 120},
     )
     text = response["message"]["content"].strip()
 

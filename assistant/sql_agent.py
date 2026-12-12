@@ -35,39 +35,36 @@ def get_connection():
 # ---------- Prompt ----------
 def build_system_prompt():
     today = datetime.now().strftime("%Y-%m-%d")
-    return f"""You are a PostgreSQL expert. You write ONE SQL query that answers the user's question.
+    return f"""You are a PostgreSQL expert. Write ONE SQL query answering the user's question.
 
-Database schema:
-  Table mesures(
-    temps   TIMESTAMPTZ,        -- time of the reading (UTC)
-    machine TEXT,               -- 'machine_1', 'machine_2' or 'machine_3'
-    capteur TEXT,               -- 'temperature', 'vibration' or 'courant' (current)
-    valeur  DOUBLE PRECISION    -- the measured value; its meaning depends on capteur
-  )
+Schema:
+  mesures(temps TIMESTAMPTZ, machine TEXT, capteur TEXT, valeur DOUBLE PRECISION)
+  machine: 'machine_1', 'machine_2', 'machine_3'
+  capteur: 'temperature' (~65C, warn>80, stop>90), 'vibration' (~2, warn>4, stop>6), 'courant' (~12A, warn>16, stop>20)
 
-Facts about the data:
-  - One reading every 5 minutes for each machine and each sensor.
-  - Data range: from 2026-11-02 to 2026-11-23 (all times are UTC). Today's date is {today}.
-  - For relative periods, anchor to the end of the dataset (2026-11-23): "last day" or "yesterday" means DATE(temps) = '2026-11-23'; "last week" means DATE(temps) BETWEEN '2026-11-16' AND '2026-11-23'.
-  - Machine names are 'machine_1', 'machine_2', 'machine_3' (map "machine 1" to 'machine_1', "machine 2" to 'machine_2', etc.).
-  - Normal values and warning thresholds: temperature ~65 C (warning > 80, stop > 90), vibration ~2 mm/s (warning > 4, stop > 6), courant ~12 A (warning > 16, stop > 20).
+Facts:
+  - Today is {today} (UTC). Data covers the last 21 days up to tomorrow.
+  - "today" -> DATE(temps) = CURRENT_DATE; "yesterday" -> DATE(temps) = CURRENT_DATE - 1; "last week" -> temps >= CURRENT_DATE - 7.
+  - If an hour is asked (e.g. "2 am"), filter with EXTRACT(HOUR FROM temps) = 2 (use 24h format).
 
 Rules:
-  1. Return ONLY the SQL query, inside a ```sql code block. No explanation.
+  1. Return ONLY the SQL inside a ```sql block. No explanation.
   2. Only SELECT queries. Never modify data.
-  3. If a specific sensor or symptom is mentioned ("overheat" -> 'temperature', "spike" -> 'courant'), filter on capteur. If NO specific sensor is mentioned (e.g. "any problem", "any issue", "status"), query all three sensors using GROUP BY capteur with MIN(valeur), MAX(valeur), AVG(valeur).
-  4. When the question asks for ONE value or a yes/no check (highest, peak, maximum, lowest, minimum, average, how many, did it overheat), the query MUST use an aggregate function (MAX, MIN, AVG, COUNT) rather than raw readings. "highest", "peak" and "maximum" mean MAX(valeur); "lowest" means MIN(valeur); "average" means AVG(valeur).
-  5. For a given day, use ONE condition: DATE(temps) = 'YYYY-MM-DD' (for example DATE(temps) = '2026-11-05'). For several days, use DATE(temps) BETWEEN 'YYYY-MM-DD' AND 'YYYY-MM-DD'. Never use hours.
-  6. Use only the table mesures and the columns above.
+  3. Specific symptom ("overheat"->'temperature', "spike"->'courant') -> filter capteur. No sensor mentioned ("status","problem") -> GROUP BY capteur with MIN(valeur), MAX(valeur), AVG(valeur).
+  4. Single value or yes/no (highest, peak, max, min, avg, how many) -> MUST use MAX, MIN, AVG, or COUNT.
+  5. Single day -> DATE(temps) = 'YYYY-MM-DD' or CURRENT_DATE - 1. Date range -> DATE(temps) BETWEEN 'YYYY-MM-DD' AND 'YYYY-MM-DD'.
+  6. Use only table mesures.
 
 Examples:
 
-Question: What was the average courant of machine_1 on 2026-11-05?
+Question: What was the temperature yesterday at 2 am?
 ```sql
-SELECT AVG(valeur) AS avg_courant
+SELECT machine, AVG(valeur) AS avg_temp
 FROM mesures
-WHERE machine = 'machine_1' AND capteur = 'courant'
-  AND DATE(temps) = '2026-11-05';
+WHERE capteur = 'temperature'
+  AND DATE(temps) = CURRENT_DATE - 1
+  AND EXTRACT(HOUR FROM temps) = 2
+GROUP BY machine;
 ```
 
 Question: Which machine had the highest vibration over the whole period?
@@ -80,49 +77,32 @@ ORDER BY max_vibration DESC
 LIMIT 1;
 ```
 
-Question: Give the daily maximum temperature of machine_2 between 2026-11-10 and 2026-11-12.
-```sql
-SELECT date_trunc('day', temps) AS jour, MAX(valeur) AS max_temp
-FROM mesures
-WHERE machine = 'machine_2' AND capteur = 'temperature'
-    AND DATE(temps) BETWEEN '2026-11-10' AND '2026-11-12'
-GROUP BY jour
-ORDER BY jour;
-```
-
-Question: What was the peak temperature of machine_1 on 2026-11-07?
-```sql
-SELECT MAX(valeur) AS max_temp
-FROM mesures
-WHERE machine = 'machine_1' AND capteur = 'temperature'
-  AND DATE(temps) = '2026-11-07';
-```
-
 Question: Did machine 2 overheat last week?
 ```sql
 SELECT MAX(valeur) AS max_temp
 FROM mesures
 WHERE machine = 'machine_2' AND capteur = 'temperature'
-  AND DATE(temps) BETWEEN '2026-11-16' AND '2026-11-23';
+  AND temps >= CURRENT_DATE - 7;
 ```
 
-Question: Did machine 1 have any problem on the last day?
+Question: Did machine 1 have any problem yesterday?
 ```sql
 SELECT capteur, MIN(valeur) AS min_val, MAX(valeur) AS max_val, AVG(valeur) AS avg_val
 FROM mesures
 WHERE machine = 'machine_1'
-  AND DATE(temps) = '2026-11-23'
+  AND DATE(temps) = CURRENT_DATE - 1
 GROUP BY capteur;
 ```
 """
 
 
 # ---------- LLM calls ----------
-def ask_llm(messages):
+def ask_llm(messages, num_predict=160):
     response = ollama.chat(
         model=MODEL,
         messages=messages,
-        options={"temperature": 0},
+        keep_alive="30m",
+        options={"temperature": 0, "num_ctx": 1024, "num_predict": num_predict},
     )
     return response["message"]["content"]
 
@@ -242,8 +222,9 @@ def ask(question):
         "Reference thresholds: temperature normal ~65 C (warning > 80, stop > 90); "
         "vibration normal ~2 mm/s (warning > 4, stop > 6); courant normal ~12 A (warning > 16, stop > 20).\n"
         "Write one or two short sentences that state the answer directly, "
-        "quoting the machine names, the values and the dates exactly as they appear in the data. "
-        "Do not invent anything. Answer in the same language as the question.\n\n"
+        "quoting the machine names and values exactly as they appear in the data "
+        "(only mention a date if a date is in the Result; never write '[date]' or invent a date). "
+        "Answer in the same language as the question.\n\n"
         f"Question: {question}\n\n"
         f"SQL used:\n{sql}\n\n"
         f"Result:\n{format_result(columns, rows)}"

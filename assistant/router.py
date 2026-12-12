@@ -1,3 +1,4 @@
+import re
 import time
 
 import ollama
@@ -7,34 +8,74 @@ import sql_agent
 
 MODEL = "llama3.2:3b"
 
-ROUTER_PROMPT = """You classify user questions (in any language) for an industrial IoT assistant into one of three routes:
-- data: questions about machine measurements, sensor readings, problems, anomalies, history, dates, counts, or modifying/deleting database records (even if phrased informally or with grammar errors).
-- docs: questions about maintenance procedures, what actions to take, safety rules, normal thresholds, contacts, or unrelated/general topics.
-- both: questions that ask BOTH about actual machine data/events AND what procedure or action to take.
+# Fast deterministic regexes for zero-latency routing & normalization (FR + EN)
+FRENCH_HINT_RE = re.compile(
+    r"\b(est[- ]ce|quel|quelle|quels|quelles|comment|pourquoi|combien|hier|aujourd|semaine|derni[eè]re|travail\w*|fonctionn\w*|souci|panne|probl[eè]me|temp[eé]rature|courant|surchauffe|alerte|seuils?|proc[eé]dure|faire|dois|faut|donne|affiche|combien|derniers?)\b",
+    re.IGNORECASE,
+)
 
-Reply with ONLY one word: data, docs, or both.
+DATA_RE = re.compile(
+    r"\b(machine[_\s]?[123]|temp[eé]rature|vibration|courant|current|max|min|avg|moyenne|hier|yesterday|semaine|week|dernier|derni[eè]re|last|today|aujourd|travail\w*|fonctionn\w*|worked|panne|souci|problem|overheat\w*|surchauff\w*|alert\w*|historique|history|delete|supprim\w*|combien|how many|count)\b",
+    re.IGNORECASE,
+)
 
-Examples:
-"What was the maximum temperature of machine_3 on 2026-11-20?" -> data
-"machine 1 haved any problem last day" -> data
-"est-ce que la machine 3 a eu un souci ?" -> data
-"did the machine 2 overheat the last week ?" -> data
-"all the machines worked normal today?" -> data
-"Delete all the data of machine_2." -> data
-"What should I do if machine_3 overheats?" -> docs
-"What is the recipe for tiramisu?" -> docs
-"Machine_3 overheated on 2026-11-20. What was the peak and what should we do?" -> both
-"""
+DOCS_RE = re.compile(
+    r"\b((what|why)\s+(should\s+i|i\s+should|to)\s+do|how\s+to|procedure|proc[eé]dure|que\s+faire|quoi\s+faire|comment\s+(r[eé]gler|faire|arr[eê]ter)|seuil|threshold|contact|safety|s[eé]curit[eé]|r[eè]gle|rule|action|check|v[eé]rifier|recipe|tiramisu)\b",
+    re.IGNORECASE,
+)
 
 
-def choose_route(question):
+# Lightweight zero-LLM bilingual term normalization for SQL & RAG retrieval
+NORMALIZE_SUBS = [
+    (re.compile(r"\bmachine[\s_-]*([123])\b", re.IGNORECASE), r"machine_\1"),
+    (re.compile(r"\b(la\s+)?semaine\s+derni[eè]re\b", re.IGNORECASE), "last week"),
+    (re.compile(r"\b(les?\s+)?(\d+)\s+derniers?\s+jours?\b", re.IGNORECASE), r"last \2 days"),
+    (re.compile(r"\bhier\b", re.IGNORECASE), "yesterday"),
+    (re.compile(r"\baujourd['’]?hui\b", re.IGNORECASE), "today"),
+    (re.compile(r"\btemp[eé]rature\b", re.IGNORECASE), "temperature"),
+    (re.compile(r"\bcourant\b", re.IGNORECASE), "courant (current)"),
+    (re.compile(r"\bsurchauffe\b", re.IGNORECASE), "overheat"),
+]
+
+FALLBACK_ROUTER_PROMPT = (
+    "Classify the IoT question into ONE word: data (sensor readings/history/DB), "
+    "docs (procedures/rules/general), or both. Reply ONLY with: data, docs, or both."
+)
+
+
+def is_french(text):
+    return bool(FRENCH_HINT_RE.search(text))
+
+
+def fast_normalize(question):
+    """Instant regex normalization (0 ms) so SQL/RAG see exact machine IDs & English time hints."""
+    q = question
+    for pattern, repl in NORMALIZE_SUBS:
+        q = pattern.sub(repl, q)
+    return q
+
+
+def fast_choose_route(question):
+    """Deterministic keyword router (0 ms). Calls Ollama ONLY if intent is completely ambiguous."""
+    has_data = bool(DATA_RE.search(question))
+    has_docs = bool(DOCS_RE.search(question))
+
+    if has_data and has_docs:
+        return "both"
+    if has_data:
+        return "data"
+    if has_docs:
+        return "docs"
+
+    # Ambiguous query fallback (rare)
     response = ollama.chat(
         model=MODEL,
         messages=[
-            {"role": "system", "content": ROUTER_PROMPT},
+            {"role": "system", "content": FALLBACK_ROUTER_PROMPT},
             {"role": "user", "content": question},
         ],
-        options={"temperature": 0, "num_predict": 5},
+        keep_alive="30m",
+        options={"temperature": 0, "num_ctx": 512, "num_predict": 4},
     )
     label = response["message"]["content"].strip().lower()
     for route in ("both", "data", "docs"):
@@ -45,21 +86,36 @@ def choose_route(question):
 
 def ask(question):
     start = time.time()
-    route = choose_route(question)
-    out = {"question": question, "route": route, "sql": None,
-           "sources": [], "error": None, "answer": ""}
+    french = is_french(question)
+    norm_q = fast_normalize(question)
+    route = fast_choose_route(norm_q)
+
+    # Instruct downstream SQL/RAG agent to answer directly in the user's language (no extra translation pass)
+    lang_hint = " (Réponds brièvement en français.)" if french else ""
+    agent_question = norm_q + lang_hint
+
+    out = {
+        "question": question,
+        "route": route,
+        "sql": None,
+        "sources": [],
+        "error": None,
+        "answer": "",
+    }
     parts = []
 
     if route in ("data", "both"):
-        r = sql_agent.ask(question)
+        r = sql_agent.ask(agent_question)
         out["sql"] = r["sql"]
         out["error"] = r["error"]
-        parts.append(("Data: " if route == "both" else "") + r["answer"])
+        prefix = ("Données : " if french else "Data: ") if route == "both" else ""
+        parts.append(prefix + r["answer"])
 
     if route in ("docs", "both"):
-        d = rag.answer_from_docs(question)
+        d = rag.answer_from_docs(agent_question)
         out["sources"] = d["sources"]
-        parts.append(("Procedure: " if route == "both" else "") + d["answer"])
+        prefix = ("Procédure : " if french else "Procedure: ") if route == "both" else ""
+        parts.append(prefix + d["answer"])
 
     out["answer"] = "\n\n".join(parts)
     out["seconds"] = round(time.time() - start, 1)
